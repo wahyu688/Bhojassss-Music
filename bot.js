@@ -6,6 +6,9 @@ const {
 const prism = require('prism-media');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { Ytdl, parseVideoId } = require('@distube/ytdl-core');
 const { Soundcloud } = require('soundcloud.ts');
 
@@ -110,10 +113,18 @@ async function resourceOf(song) {
 // ytdl-core 5.2.1 gagal solve player YouTube terbaru (b485e332) dari IP server; yt-dlp jauh lebih cepat di-update.
 // ytdl-core tetap dipakai buat search, karena search nggak lewat solver.
 const execFileAsync = promisify(execFile);
+// IP server sering kena "Sign in to confirm you're not a bot": isi cookies.txt (mentah atau base64) dari env ditulis ke file
+const COOKIES = process.env.YOUTUBE_COOKIES && path.join(os.tmpdir(), 'yt-cookies.txt');
+if (COOKIES) {
+  const v = process.env.YOUTUBE_COOKIES.trim();
+  fs.writeFileSync(COOKIES, v.includes('\t') ? v : Buffer.from(v, 'base64').toString(), { mode: 0o600 });
+}
 async function ytdlp(args) {
   try {
-    const { stdout } = await execFileAsync(process.env.YTDLP_PATH || 'yt-dlp',
-      ['--js-runtimes', 'node', '--no-playlist', '--no-warnings', '-q', ...args], { timeout: 30_000 });
+    const { stdout } = await execFileAsync(process.env.YTDLP_PATH || 'yt-dlp', [
+      '--js-runtimes', 'node', '--no-playlist', '--no-warnings', '-q',
+      ...(COOKIES ? ['--cookies', COOKIES] : []), ...args,
+    ], { timeout: 30_000 });
     return stdout.trim().split('\n');
   } catch (err) {
     if (err.code === 'ENOENT') throw new Error('yt-dlp belum terinstall (atau isi YTDLP_PATH)');
