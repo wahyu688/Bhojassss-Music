@@ -4,7 +4,9 @@ const {
   AudioPlayerStatus, VoiceConnectionStatus, entersState, StreamType,
 } = require('@discordjs/voice');
 const prism = require('prism-media');
-const { Ytdl, Quality, parseVideoId } = require('@distube/ytdl-core');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { Ytdl, parseVideoId } = require('@distube/ytdl-core');
 const { Soundcloud } = require('soundcloud.ts');
 
 const PREFIX = process.env.PREFIX || '!';
@@ -87,8 +89,8 @@ async function resolve(input) {
   }
   const id = /^https?:\/\//.test(input) && parseVideoId(input);
   if (id) {
-    const { videoDetails: d } = await yt.getInfo(input);
-    return { songs: [ytSong(id, d.title, d.author?.name, Number(d.lengthSeconds) || undefined)] };
+    const [title, author, duration] = await ytdlp(['--print', 'title', '--print', 'uploader', '--print', 'duration', input]);
+    return { songs: [ytSong(id, title, author, Number(duration) || undefined)] };
   }
   return { songs: [await searchYT(input)] };
 }
@@ -99,18 +101,32 @@ async function resourceOf(song) {
     song.url = v.url;
     song.source = 'youtube';
   }
-  if (song.source === 'soundcloud') {
-    // URL stream langsung ke ffmpeg; streamTrack bawaan soundcloud.ts rusak kalau path project ada spasinya
-    const url = await sc.util.streamLink(song.url);
-    const ff = new prism.FFmpeg({
-      args: ['-reconnect', '1', '-reconnect_streamed', '1', '-i', url,
-        '-analyzeduration', '0', '-loglevel', '0', '-f', 's16le', '-ar', '48000', '-ac', '2'],
-    });
-    return createAudioResource(ff, { inputType: StreamType.Raw });
+  // streamTrack bawaan soundcloud.ts rusak kalau path project ada spasinya, jadi URL-nya langsung ke ffmpeg
+  if (song.source === 'soundcloud') return ffmpegResource(await sc.util.streamLink(song.url));
+  const [url] = await ytdlp(['-f', 'bestaudio/best', '-g', song.url]);
+  return ffmpegResource(url);
+}
+
+// ytdl-core 5.2.1 gagal solve player YouTube terbaru (b485e332) dari IP server; yt-dlp jauh lebih cepat di-update.
+// ytdl-core tetap dipakai buat search, karena search nggak lewat solver.
+const execFileAsync = promisify(execFile);
+async function ytdlp(args) {
+  try {
+    const { stdout } = await execFileAsync(process.env.YTDLP_PATH || 'yt-dlp',
+      ['--js-runtimes', 'node', '--no-playlist', '--no-warnings', '-q', ...args], { timeout: 30_000 });
+    return stdout.trim().split('\n');
+  } catch (err) {
+    if (err.code === 'ENOENT') throw new Error('yt-dlp belum terinstall (atau isi YTDLP_PATH)');
+    throw new Error(err.stderr?.trim().split('\n').pop() || err.message);
   }
-  return createAudioResource(
-    yt.download(song.url, { quality: Quality.HighestAudio, filter: { hasAudio: true, hasVideo: false } }),
-  );
+}
+
+function ffmpegResource(url) {
+  const ff = new prism.FFmpeg({
+    args: ['-reconnect', '1', '-reconnect_streamed', '1', '-i', url,
+      '-analyzeduration', '0', '-loglevel', '0', '-f', 's16le', '-ar', '48000', '-ac', '2'],
+  });
+  return createAudioResource(ff, { inputType: StreamType.Raw });
 }
 
 // ---------- Embed ----------
