@@ -1,7 +1,7 @@
 const { Client, GatewayIntentBits, EmbedBuilder } = require('discord.js');
 const {
   joinVoiceChannel, createAudioPlayer, createAudioResource,
-  AudioPlayerStatus, VoiceConnectionStatus, entersState, StreamType,
+  AudioPlayerStatus, VoiceConnectionStatus, entersState, StreamType, generateDependencyReport,
 } = require('@discordjs/voice');
 const prism = require('prism-media');
 const { execFile } = require('node:child_process');
@@ -135,8 +135,9 @@ async function ytdlp(args) {
 function ffmpegResource(url) {
   const ff = new prism.FFmpeg({
     args: ['-reconnect', '1', '-reconnect_streamed', '1', '-i', url,
-      '-analyzeduration', '0', '-loglevel', '0', '-f', 's16le', '-ar', '48000', '-ac', '2'],
+      '-analyzeduration', '0', '-loglevel', 'error', '-f', 's16le', '-ar', '48000', '-ac', '2'],
   });
+  ff.process.stderr.on('data', (d) => console.error('[ffmpeg]', d.toString().trim()));
   return createAudioResource(ff, { inputType: StreamType.Raw });
 }
 
@@ -200,6 +201,7 @@ async function playNext(guildId) {
     return q.text.send(info('👋 Antrian habis, cabut dulu.'));
   }
   try {
+    console.log(`[play] ${song.platform}: ${song.title} (${song.url ?? 'cari di YouTube'})`);
     q.player.play(await resourceOf(song));
     q.text.send({ embeds: [nowPlayingEmbed(q)] });
   } catch (err) {
@@ -221,16 +223,29 @@ function createQueue(msg, voiceChannel) {
   queues.set(msg.guild.id, q);
 
   player.on(AudioPlayerStatus.Idle, () => { q.songs.shift(); playNext(msg.guild.id); });
-  player.on('error', (err) => q.text.send(errorEmbed(`Error audio: ${err.message}`))); // lalu jadi Idle -> lanjut
-  connection.on(VoiceConnectionStatus.Disconnected, async () => {
+  player.on('error', (err) => {
+    console.error('[player]', err);
+    q.text.send(errorEmbed(`Error audio: ${err.message}`)); // lalu jadi Idle -> lanjut
+  });
+  player.on('stateChange', (a, b) => console.log(`[player] ${a.status} -> ${b.status}`));
+  connection.on('stateChange', (a, b) => console.log(`[voice] ${a.status} -> ${b.status}`,
+    b.reason !== undefined ? `reason=${b.reason} closeCode=${b.closeCode}` : ''));
+  // tanpa listener ini, error jaringan voice bikin proses crash dan bot keluar diam-diam
+  connection.on('error', (err) => {
+    console.error('[voice]', err);
+    q.text.send(errorEmbed(`Error koneksi voice: ${err.message}`));
+  });
+  connection.on(VoiceConnectionStatus.Disconnected, async (_, state) => {
     try { // reconnect kalau cuma pindah channel/region, selain itu bersihin
       await Promise.race([
         entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
         entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
       ]);
     } catch {
+      if (queues.get(msg.guild.id) !== q) return; // udah di-!stop
       connection.destroy();
       queues.delete(msg.guild.id);
+      q.text.send(errorEmbed(`Keputus dari voice (closeCode ${state.closeCode ?? '-'}), coba \`${PREFIX}play\` lagi.`));
     }
   });
   return q;
@@ -326,6 +341,7 @@ client.on('messageCreate', async (msg) => {
 });
 
 if (require.main === module) {
+  console.log(generateDependencyReport());
   client.once('clientReady', () => console.log(`Online sebagai ${client.user.tag}`));
   client.login(process.env.DISCORD_TOKEN);
 }
