@@ -4,7 +4,7 @@ const {
   AudioPlayerStatus, VoiceConnectionStatus, entersState, StreamType, generateDependencyReport,
 } = require('@discordjs/voice');
 const prism = require('prism-media');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -105,9 +105,31 @@ async function resourceOf(song) {
     song.source = 'youtube';
   }
   // streamTrack bawaan soundcloud.ts rusak kalau path project ada spasinya, jadi URL-nya langsung ke ffmpeg
-  if (song.source === 'soundcloud') return ffmpegResource(await sc.util.streamLink(song.url));
-  const [url] = await ytdlp(['-f', 'bestaudio/best', '-g', song.url]);
-  return ffmpegResource(url);
+  if (song.source === 'soundcloud') {
+    return rawResource(ffmpeg(['-reconnect', '1', '-reconnect_streamed', '1', '-i', await sc.util.streamLink(song.url)]));
+  }
+  // yt-dlp yang download sendiri (header, HLS, retry diurus dia), ffmpeg tinggal baca dari stdin.
+  // Link -g dibuka langsung pakai ffmpeg cuma bunyi sebentar lalu berhenti di Railway.
+  const proc = spawn(YTDLP, ytdlpArgs(['-f', 'bestaudio/best', '-o', '-', song.url]));
+  const ff = ffmpeg([]); // tanpa -i, prism baca dari stdin
+  const resource = rawResource(ff);
+  // error harus ke playStream; ff.destroy(err) nggak diterusin ke player, jadi player cuma diam-diam idle
+  // setImmediate: spawn yang langsung gagal (ENOENT) jangan sampai error duluan sebelum player.play() pasang listener
+  const fail = (err) => setImmediate(() => resource.playStream.destroy(err));
+  let log = '';
+  let bytes = 0;
+  proc.stdout.on('data', (c) => { bytes += c.length; });
+  proc.stderr.on('data', (d) => { log += d; console.error('[yt-dlp]', d.toString().trim()); });
+  proc.on('error', (err) => fail(err.code === 'ENOENT' ? new Error('yt-dlp belum terinstall (atau isi YTDLP_PATH)') : err));
+  proc.on('close', (code, signal) => {
+    console.log(`[yt-dlp] selesai, kode ${code ?? signal}, ${bytes} byte`);
+    if (signal) return; // di-kill karena skip/stop
+    if (code) fail(new Error(log.trim().split('\n').pop() || `yt-dlp gagal (kode ${code})`));
+    else if (!bytes) fail(new Error('yt-dlp nggak ngeluarin audio'));
+  });
+  proc.stdout.pipe(ff);
+  ff.once('close', () => proc.kill()); // di-skip/stop: berhentiin download
+  return resource;
 }
 
 // ytdl-core 5.2.1 gagal solve player YouTube terbaru (b485e332) dari IP server; yt-dlp jauh lebih cepat di-update.
@@ -119,12 +141,13 @@ if (COOKIES) {
   const v = process.env.YOUTUBE_COOKIES.trim();
   fs.writeFileSync(COOKIES, v.includes('\t') ? v : Buffer.from(v, 'base64').toString(), { mode: 0o600 });
 }
+const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
+const ytdlpArgs = (args) => [
+  '--js-runtimes', 'node', '--no-playlist', '--no-warnings', '-q', ...(COOKIES ? ['--cookies', COOKIES] : []), ...args,
+];
 async function ytdlp(args) {
   try {
-    const { stdout } = await execFileAsync(process.env.YTDLP_PATH || 'yt-dlp', [
-      '--js-runtimes', 'node', '--no-playlist', '--no-warnings', '-q',
-      ...(COOKIES ? ['--cookies', COOKIES] : []), ...args,
-    ], { timeout: 30_000 });
+    const { stdout } = await execFileAsync(YTDLP, ytdlpArgs(args), { timeout: 30_000 });
     return stdout.trim().split('\n');
   } catch (err) {
     if (err.code === 'ENOENT') throw new Error('yt-dlp belum terinstall (atau isi YTDLP_PATH)');
@@ -132,14 +155,12 @@ async function ytdlp(args) {
   }
 }
 
-function ffmpegResource(url) {
-  const ff = new prism.FFmpeg({
-    args: ['-reconnect', '1', '-reconnect_streamed', '1', '-i', url,
-      '-analyzeduration', '0', '-loglevel', 'error', '-f', 's16le', '-ar', '48000', '-ac', '2'],
-  });
+function ffmpeg(inputArgs) {
+  const ff = new prism.FFmpeg({ args: [...inputArgs, '-loglevel', 'error', '-f', 's16le', '-ar', '48000', '-ac', '2'] });
   ff.process.stderr.on('data', (d) => console.error('[ffmpeg]', d.toString().trim()));
-  return createAudioResource(ff, { inputType: StreamType.Raw });
+  return ff;
 }
+const rawResource = (ff) => createAudioResource(ff, { inputType: StreamType.Raw });
 
 // ---------- Embed ----------
 function fmt(sec) {
